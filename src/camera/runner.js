@@ -21,11 +21,9 @@ const SLOW_FRAME_MS = 40;
 const HEAVY_FRAME_MS = 70;
 const RETRY_BASE_MS = 4000;
 const RETRY_MAX_MS = 60000;
-/** Partage caméra : regarde ~2 s, puis lâche ~4 s (CodeCapture / Discord / Chrome). */
-const HOLD_MS = 2000;
-const LEND_MS = 4000;
-const BUSY_LEND_MS = 20000;
-const GUM_TIMEOUT_MS = 1200;
+/** Si la cam est prise ailleurs : réessaie après pause. Sinon on la garde ouverte. */
+const BUSY_RETRY_MS = 8000;
+const GUM_TIMEOUT_MS = 3500;
 
 let landmarker = null;
 let loadPromise = null;
@@ -65,13 +63,9 @@ function masterOn(cfg) {
   return !!(cfg && cfg.enabled);
 }
 
-function anyDiodeOn(cfg) {
-  if (!cfg?.diodes) return false;
-  return Object.values(cfg.diodes).some((d) => d && d.on);
-}
-
 function shouldRun(cfg) {
-  return masterOn(cfg) && anyDiodeOn(cfg);
+  // Master ON = cam ouverte + détection. Les diodes ON contrôlent seulement les actions.
+  return masterOn(cfg);
 }
 
 function clearTimers() {
@@ -160,18 +154,13 @@ function yieldCamera(reason) {
   resetHoldState();
   yielded = true;
   if (!shouldRun(config)) return;
-  if (reason === 'lend') {
-    retryDelay = RETRY_BASE_MS;
-    scheduleRetry(LEND_MS);
-    return;
-  }
   if (
     reason === 'NotReadableError' ||
     reason === 'TrackStartError' ||
     reason === 'AbortError' ||
     reason === 'busy'
   ) {
-    scheduleRetry(BUSY_LEND_MS);
+    scheduleRetry(BUSY_RETRY_MS);
     return;
   }
   scheduleRetry();
@@ -365,11 +354,6 @@ function look() {
       yieldCamera('device-lost');
       return;
     }
-    // Lâche la caméra régulièrement SEULEMENT si on l’a ouverte nous-mêmes
-    if (!sharedStream && holdStarted && started - holdStarted >= HOLD_MS) {
-      yieldCamera('lend');
-      return;
-    }
     const skip = shouldSkipFrame();
     if (!skip && video.readyState >= 2 && video.videoWidth && landmarker && engine) {
       const targetWidth = 320;
@@ -561,7 +545,19 @@ export function cameraYielded() {
   return yielded;
 }
 
-/** Libère tout de suite la webcam (autres apps). */
+/** Libère tout de suite la webcam (autres apps), puis réessaie. */
 export function lendCameraNow() {
-  if (running || starting || stream) yieldCamera('lend');
+  if (sharedStream) return;
+  if (running || starting || stream) {
+    running = false;
+    starting = false;
+    clearTimeout(visionTimer);
+    visionTimer = 0;
+    releaseTracks();
+    engine?.reset();
+    engine = null;
+    prev = null;
+    yielded = true;
+    if (shouldRun(config)) scheduleRetry(BUSY_RETRY_MS);
+  }
 }
